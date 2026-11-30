@@ -2,6 +2,8 @@ import { Router } from "express";
 import { optionalAuth } from "../middleware/authMiddleware";
 import {
   explorePlayers,
+  explorePlayersWaiting,
+  exploreLive,
   exploreTournaments,
   getPublicTournament,
   getPublicTournamentPlayerStats,
@@ -14,7 +16,9 @@ const router = Router();
 router.use(optionalAuth);
 
 router.get("/players", explorePlayers);
+router.get("/players/waiting", explorePlayersWaiting);
 router.get("/tournaments", exploreTournaments);
+router.get("/live", exploreLive);
 router.get("/tournaments/:tournamentId", getPublicTournament);
 router.get("/tournaments/:tournamentId/player-stats", getPublicTournamentPlayerStats);
 router.get("/tournaments/:tournamentId/matches/:matchId", getPublicTournamentScorecard);

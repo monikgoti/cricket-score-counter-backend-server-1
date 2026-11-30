@@ -6,11 +6,14 @@ import {
   deleteTournament,
   deleteTournamentTeam,
   getTournament,
+  getTournamentAwards,
   getTournamentLogo,
   getTournamentMatchesList,
   getTournaments,
   getTournamentTeams,
   recalculateTournamentTeamStatistics,
+  setManOfTheMatch,
+  setManOfTheTournament,
   startTournamentMatch,
   updateTournament,
   updateTournamentTeam,
@@ -84,6 +87,18 @@ router.post(
   "/:tournamentId/matches/:matchId/fix",
   requireAuth,
   completeTournamentMatch,
+);
+
+router.get("/:tournamentId/awards", requireAuth, getTournamentAwards);
+router.put(
+  "/:tournamentId/matches/:matchId/man-of-the-match",
+  requireAuth,
+  setManOfTheMatch,
+);
+router.put(
+  "/:tournamentId/man-of-the-tournament",
+  requireAuth,
+  setManOfTheTournament,
 );
 
 export default router;

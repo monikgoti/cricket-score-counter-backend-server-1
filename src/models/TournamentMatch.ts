@@ -9,6 +9,35 @@ export const TOURNAMENT_MATCH_STATUSES = [
 export type TournamentMatchStatus = (typeof TOURNAMENT_MATCH_STATUSES)[number];
 export type TossDecision = "bat" | "bowl";
 
+/** League fixture, or a playoff decided from the points table. */
+export const TOURNAMENT_MATCH_STAGES = ["league", "semi_final", "final"] as const;
+export type TournamentMatchStage = (typeof TOURNAMENT_MATCH_STAGES)[number];
+/** SF1: 1st v 4th, SF2: 2nd v 3rd, F: the final. */
+export const PLAYOFF_SLOTS = ["SF1", "SF2", "F"] as const;
+export type PlayoffSlot = (typeof PLAYOFF_SLOTS)[number];
+
+export interface IPlayerAward {
+  name: string;
+  teamId?: Types.ObjectId;
+  /** Linked player profile, when the player has one. */
+  playerId?: string;
+  /** Short performance line, e.g. "56 (34) · 2/18". */
+  summary?: string;
+  /** true while it's still the app's automatic pick (organizer hasn't changed it). */
+  auto?: boolean;
+}
+
+export const playerAwardSchema = new Schema<IPlayerAward>(
+  {
+    name: { type: String, trim: true, required: true },
+    teamId: { type: Schema.Types.ObjectId, ref: "TournamentTeam" },
+    playerId: { type: String, trim: true },
+    summary: { type: String, trim: true },
+    auto: { type: Boolean, default: false },
+  },
+  { _id: false },
+);
+
 export interface ITournamentMatch extends Document {
   tournament: Types.ObjectId;
   organizer: Types.ObjectId;
@@ -16,6 +45,10 @@ export interface ITournamentMatch extends Document {
   team2: Types.ObjectId;
   pairKey: string;
   status: TournamentMatchStatus;
+  /** Missing on matches created before playoffs existed: treat as "league". */
+  stage?: TournamentMatchStage;
+  playoffSlot?: PlayoffSlot;
+  manOfTheMatch?: IPlayerAward;
   tossWinnerTeam?: Types.ObjectId;
   tossDecision?: TossDecision;
   battingFirstTeam?: Types.ObjectId;
@@ -64,6 +97,18 @@ const tournamentMatchSchema = new Schema<ITournamentMatch>(
       type: String,
       enum: TOURNAMENT_MATCH_STATUSES,
       default: "scheduled",
+    },
+    stage: {
+      type: String,
+      enum: TOURNAMENT_MATCH_STAGES,
+      default: "league",
+    },
+    playoffSlot: {
+      type: String,
+      enum: PLAYOFF_SLOTS,
+    },
+    manOfTheMatch: {
+      type: playerAwardSchema,
     },
     tossWinnerTeam: {
       type: Schema.Types.ObjectId,

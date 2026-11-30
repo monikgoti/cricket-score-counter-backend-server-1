@@ -18,8 +18,10 @@ import savedMatchRoutes from "./routes/savedMatchRoutes";
 import statsRoutes from "./routes/statsRoutes";
 import tournamentRoutes from "./routes/tournamentRoutes";
 import exploreRoutes from "./routes/exploreRoutes";
+import { getAppConfig } from "./controllers/appConfigController";
 import { SocketIOClientEvents, SocketIOEvents } from "./utils/constant";
 import { setSocketServer } from "./utils/socketState";
+import { forgetLiveGame, markLiveGameOffline, setLiveGamesProvider, touchLiveGame } from "./utils/liveGames";
 import { Socket, Server as SocketIOServer } from "socket.io";
 
 type GameScorePayload = Record<string, unknown> | string;
@@ -29,6 +31,8 @@ type LiveUpdatePayload = {
 };
 const gameScores = new Map<string, GameScorePayload>();
 const gameScoresClient = new Map<string, string>();
+// GET /api/v1/explore/live reads the games being scored right now.
+setLiveGamesProvider(() => gameScores.entries());
 
 const formatOvers = (over: number, ball: number): string => {
   const safeOver = Number.isFinite(over) ? over : 0;
@@ -106,9 +110,13 @@ const buildStatusText = (payload: Record<string, unknown>): string | null => {
 const buildLiveUpdateFromScore = (
   payload: Record<string, unknown>,
 ): string | null => {
+  // teams never rotate: teams[0] bats first, teams[1] chases the target.
+  const chasing =
+    typeof payload.targetScore === "number" && payload.targetScore > 0;
+  const battingIndex = chasing ? 1 : 0;
   const teamName =
-    Array.isArray(payload.teams) && typeof payload.teams[0] === "string"
-      ? payload.teams[0]
+    Array.isArray(payload.teams) && typeof payload.teams[battingIndex] === "string"
+      ? payload.teams[battingIndex]
       : null;
   const score = typeof payload.score === "number" ? payload.score : null;
   const wickets = typeof payload.wickets === "number" ? payload.wickets : null;
@@ -278,7 +286,34 @@ const scheduleGameScoreBroadcast = (gameId: string, senderId: string): void => {
   );
 };
 
+// ---- Match status for viewers --------------------------------------------
+// Viewers must learn when a match stops being live, not keep showing the last
+// ball forever. "ended": the scorer ended/left the match (or reset it into a
+// new code). "scorer_offline": the scorer's connection dropped; they get a
+// grace period to come back (refresh, network blip) before it counts as
+// ended. "not_found": nobody is scoring this code right now.
+type GameStatus = "live" | "scorer_offline" | "ended" | "not_found";
+const SCORER_GRACE_MS = 45_000;
+const scorerGraceTimers = new Map<string, NodeJS.Timeout>();
+
+const gameStatusPayload = (gameId: string, status: GameStatus, reason?: string): string =>
+  JSON.stringify({ gameId, status, ...(reason ? { reason } : {}) });
+
+const emitGameStatus = (gameId: string, status: GameStatus, reason?: string, exceptSocketId?: string): void => {
+  const target = exceptSocketId ? io.to(gameId).except(exceptSocketId) : io.to(gameId);
+  target.emit(SocketIOEvents.GAME_STATUS, gameStatusPayload(gameId, status, reason));
+};
+
+const clearScorerGrace = (gameId: string): boolean => {
+  const timer = scorerGraceTimers.get(gameId);
+  if (!timer) return false;
+  clearTimeout(timer);
+  scorerGraceTimers.delete(gameId);
+  return true;
+};
+
 const forgetGame = (gameId: string): void => {
+  clearScorerGrace(gameId);
   const pending = pendingGameBroadcasts.get(gameId);
   if (pending) {
     // Deliver the final state (e.g. the winning ball) before letting go.
@@ -287,6 +322,7 @@ const forgetGame = (gameId: string): void => {
     sendGameScoreToViewers(gameId);
   }
   gameScores.delete(gameId);
+  forgetLiveGame(gameId);
   lastGameBroadcastAt.delete(gameId);
   lastGameSender.delete(gameId);
 };
@@ -325,6 +361,8 @@ app.use("/api/v1/public-players", publicPlayerRoutes);
 app.use("/api/v1/matches", savedMatchRoutes);
 app.use("/api/v1/tournaments", tournamentRoutes);
 app.use("/api/v1/explore", exploreRoutes);
+// Native app update prompt (versions come from environment variables).
+app.get("/api/v1/app-config", getAppConfig);
 app.use("/api/v1/stats", statsRoutes);
 app.use("/api/v1/analytics", analyticsRoutes);
 
@@ -333,21 +371,33 @@ io.on("connection", (socket: Socket) => {
   scheduleActiveUsersCountBroadcast();
   // On game join
   socket.on(SocketIOClientEvents.GAME_JOIN, (roomID: string) => {
+    if (typeof roomID !== "string" || !roomID) return;
     socket.join(roomID);
     if (gameScores.has(roomID)) {
       socket.emit(
         SocketIOEvents.GAME_SCORE_UPDATED,
         JSON.stringify(gameScores.get(roomID)),
       );
+      if (scorerGraceTimers.has(roomID)) {
+        socket.emit(SocketIOEvents.GAME_STATUS, gameStatusPayload(roomID, "scorer_offline"));
+      }
+    } else {
+      // Nobody is scoring this code right now (finished, abandoned, or not
+      // started yet). The scorer's own join lands here too and ignores it.
+      socket.emit(SocketIOEvents.GAME_STATUS, gameStatusPayload(roomID, "not_found"));
     }
   });
 
   // On game end
   socket.on(SocketIOClientEvents.GAME_END, (roomID: string) => {
     socket.leave(roomID);
-    if (gameScores.has(roomID)) {
+    // Only the match's scorer can end it (not any viewer who knows the code).
+    const isScorer =
+      gameScoresClient.get(socket.id) === roomID || lastGameSender.get(roomID) === socket.id;
+    if (gameScores.has(roomID) && isScorer) {
       forgetGame(roomID);
       gameScoresClient.delete(socket.id);
+      emitGameStatus(roomID, "ended", "ended", socket.id);
     }
   });
 
@@ -358,7 +408,10 @@ io.on("connection", (socket: Socket) => {
       const { gameId } = data || {};
       if (gameId) {
         gameScores.set(gameId, data);
+        touchLiveGame(gameId);
         gameScoresClient.set(socket.id, gameId);
+        // The scorer is back (refresh, reconnect): tell waiting viewers.
+        if (clearScorerGrace(gameId)) emitGameStatus(gameId, "live", undefined, socket.id);
         scheduleGameScoreBroadcast(gameId, socket.id);
       }
     },
@@ -383,10 +436,25 @@ io.on("connection", (socket: Socket) => {
 
   socket.on("disconnect", (reason) => {
     const gameId = gameScoresClient.get(socket.id);
-    if (gameId) {
-      forgetGame(gameId);
-    }
     gameScoresClient.delete(socket.id);
+    // Only the socket currently scoring the match counts; a stale socket of
+    // a scorer who already reconnected doesn't.
+    if (gameId && gameScores.has(gameId) && lastGameSender.get(gameId) === socket.id) {
+      // Keep the score for a short grace period so a refresh or a network
+      // drop doesn't end the match for everyone watching.
+      clearScorerGrace(gameId);
+      markLiveGameOffline(gameId);
+      emitGameStatus(gameId, "scorer_offline");
+      scorerGraceTimers.set(
+        gameId,
+        setTimeout(() => {
+          scorerGraceTimers.delete(gameId);
+          if (lastGameSender.get(gameId) !== socket.id) return; // a new scorer took over
+          forgetGame(gameId);
+          emitGameStatus(gameId, "ended", "scorer_left");
+        }, SCORER_GRACE_MS),
+      );
+    }
     console.log(`Client disconnected: ${socket.id}, reason: ${reason}`);
     scheduleActiveUsersCountBroadcast();
   });

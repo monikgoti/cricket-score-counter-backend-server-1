@@ -1,4 +1,5 @@
 import { Schema, model, type Document, type Types } from "mongoose";
+import { playerAwardSchema, type IPlayerAward } from "./TournamentMatch";
 
 export const TOURNAMENT_FORMATS = ["league", "knockout"] as const;
 export const BALL_TYPES = ["tennis", "leather", "custom"] as const;
@@ -26,6 +27,8 @@ export interface ITournament extends Document {
   startDate: Date;
   endDate: Date;
   location: string;
+  /** Google Maps link for the venue (share link from the Maps app). */
+  mapUrl?: string;
   logoUrl?: string;
   /** Uploaded logo (data: URL), served at GET /tournaments/:id/logo. */
   logoData?: string;
@@ -33,11 +36,16 @@ export interface ITournament extends Document {
   ballType: BallType;
   customBallType?: string;
   oversPerMatch: number;
+  /** Overs for semi-finals / the final; unset means the same as oversPerMatch. */
+  semiFinalOvers?: number;
+  finalOvers?: number;
   format: TournamentFormat;
   squadMode: TournamentSquadMode;
   status: TournamentStatus;
   /** Missing on tournaments created before visibility existed: treat as public. */
   visibility?: TournamentVisibility;
+  /** Player of the tournament, confirmed by the organizer. */
+  manOfTheTournament?: IPlayerAward;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -73,6 +81,10 @@ const tournamentSchema = new Schema<ITournament>(
       required: true,
       trim: true,
     },
+    mapUrl: {
+      type: String,
+      trim: true,
+    },
     logoUrl: {
       type: String,
       trim: true,
@@ -94,6 +106,8 @@ const tournamentSchema = new Schema<ITournament>(
       min: 1,
       max: 100,
     },
+    semiFinalOvers: { type: Number, min: 1, max: 100 },
+    finalOvers: { type: Number, min: 1, max: 100 },
     format: {
       type: String,
       enum: TOURNAMENT_FORMATS,
@@ -113,6 +127,9 @@ const tournamentSchema = new Schema<ITournament>(
       type: String,
       enum: TOURNAMENT_VISIBILITIES,
       default: "public",
+    },
+    manOfTheTournament: {
+      type: playerAwardSchema,
     },
   },
   {

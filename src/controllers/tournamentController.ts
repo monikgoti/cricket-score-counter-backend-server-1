@@ -16,9 +16,14 @@ import {
   type TournamentVisibility,
 } from "../models/Tournament";
 import {
+  PLAYOFF_SLOTS,
   TournamentMatch,
+  type IPlayerAward,
   type ITournamentMatch,
+  type PlayoffSlot,
+  type TournamentMatchStage,
 } from "../models/TournamentMatch";
+import { rankMatchPerformers, rankTournamentPerformers } from "../utils/awards";
 import {
   TournamentTeam,
   type ITeamStatistics,
@@ -64,6 +69,39 @@ const parsePositiveNumber = (value: unknown): number | null => {
   }
 
   return numberValue;
+};
+
+/**
+ * Google Maps venue link: empty clears it; otherwise an https link on a Google
+ * Maps host (maps.app.goo.gl, goo.gl/maps, google.<tld>/maps, maps.google.<tld>).
+ */
+const parseMapUrl = (value: unknown): string | undefined | "invalid" => {
+  const text = normalizeText(value);
+  if (!text) return undefined;
+  if (text.length > 2048) return "invalid";
+  let url: URL;
+  try {
+    url = new URL(text);
+  } catch {
+    return "invalid";
+  }
+  if (url.protocol !== "https:" && url.protocol !== "http:") return "invalid";
+  const host = url.hostname.toLowerCase().replace(/^www\./, "");
+  const isMaps =
+    host === "maps.app.goo.gl" ||
+    (host === "goo.gl" && url.pathname.startsWith("/maps")) ||
+    /^maps\.google\.[a-z.]+$/.test(host) ||
+    (/^google\.[a-z.]+$/.test(host) && url.pathname.startsWith("/maps"));
+  if (!isMaps) return "invalid";
+  url.protocol = "https:";
+  return url.toString();
+};
+
+/** Playoff overs: a number 1–100, or empty/0/null to use the regular overs. */
+const parsePlayoffOvers = (value: unknown): number | undefined | "invalid" => {
+  if (value === undefined || value === null || value === "" || Number(value) === 0) return undefined;
+  const overs = Number(value);
+  return Number.isInteger(overs) && overs >= 1 && overs <= 100 ? overs : "invalid";
 };
 
 const isTournamentFormat = (value: unknown): value is TournamentFormat =>
@@ -848,6 +886,38 @@ const resolveTournamentMatchFromSavedMatchPayload = async (
   return tournament ? { tournament, match } : null;
 };
 
+export const serializeAward = (
+  award: IPlayerAward | undefined | null,
+  teamById: Map<string, { name: string }>,
+) =>
+  award?.name
+    ? {
+        name: award.name,
+        teamId: award.teamId ? String(award.teamId) : "",
+        teamName: award.teamId ? teamById.get(String(award.teamId))?.name ?? "" : "",
+        playerId: award.playerId ?? "",
+        summary: award.summary ?? "",
+        auto: Boolean(award.auto),
+      }
+    : null;
+
+/** Sets the automatic Man of the Match unless the organizer already picked one. */
+const applyAutoManOfTheMatch = async (match: ITournamentMatch) => {
+  if (match.manOfTheMatch?.name && !match.manOfTheMatch.auto) return;
+  const teams = await TournamentTeam.find({ _id: { $in: [match.team1, match.team2] } });
+  const teamById = new Map(teams.map((team) => [String(team._id), team]));
+  const best = rankMatchPerformers(match, teamById)[0];
+  match.manOfTheMatch = best
+    ? {
+        name: best.name,
+        teamId: new Types.ObjectId(best.teamId),
+        playerId: best.playerId || undefined,
+        summary: best.summary,
+        auto: true,
+      }
+    : undefined;
+};
+
 export const serializeMatch = (
   match: ITournamentMatch,
   teamById: Map<string, ITournamentTeam>,
@@ -885,6 +955,9 @@ export const serializeMatch = (
       ? teamById.get(winnerTeamId)?.name ?? ""
       : "",
     resultText: match.resultText ?? "",
+    stage: match.stage ?? "league",
+    playoffSlot: match.playoffSlot ?? "",
+    manOfTheMatch: serializeAward(match.manOfTheMatch, teamById),
     scorerMatchId: match.scorerMatchId ?? "",
     snapshot: match.snapshot ?? null,
     startedAt: match.startedAt ?? "",
@@ -924,14 +997,18 @@ const serializeTournament = async (
     startDate: tournament.startDate,
     endDate: tournament.endDate,
     location: tournament.location,
+    mapUrl: tournament.mapUrl ?? "",
     logoUrl: tournament.logoUrl ?? "",
     ballType: tournament.ballType,
     customBallType: tournament.customBallType ?? "",
     oversPerMatch: tournament.oversPerMatch,
+    semiFinalOvers: tournament.semiFinalOvers ?? null,
+    finalOvers: tournament.finalOvers ?? null,
     format: tournament.format,
     squadMode: tournament.squadMode ?? "teams_only",
     visibility: tournament.visibility ?? "public",
     status: tournament.status,
+    manOfTheTournament: serializeAward(tournament.manOfTheTournament, teamById),
     teamsCount,
     teams: teams.map(serializeTeam),
     matches: matches.map((match) => {
@@ -1005,6 +1082,16 @@ const applyMatchStatsToTeams = (
   }
 
   const source: any = match.snapshot ?? {};
+
+  // Semi-finals and the final don't change the league points table, but the
+  // players' runs and wickets still count toward their tournament figures.
+  if (match.stage === "semi_final" || match.stage === "final") {
+    const playoffScorecards = source?.playerScorecardByTeam ?? {};
+    addPlayerScorecardStats(team1, playoffScorecards[team1.name]);
+    addPlayerScorecardStats(team2, playoffScorecards[team2.name]);
+    return;
+  }
+
   const team1Inning = summarizeMatchInning(source, team1Id, team1.name, "team1");
   const team2Inning = summarizeMatchInning(source, team2Id, team2.name, "team2");
   const winnerTeamId = match.winnerTeam ? String(match.winnerTeam) : "";
@@ -1147,6 +1234,19 @@ export const createTournament = async (
       return;
     }
 
+    const mapUrl = parseMapUrl(req.body?.mapUrl);
+    if (mapUrl === "invalid") {
+      res.status(400).json({ message: "Paste a Google Maps link for the venue (from Share in Google Maps)" });
+      return;
+    }
+
+    const semiFinalOvers = parsePlayoffOvers(req.body?.semiFinalOvers);
+    const finalOvers = parsePlayoffOvers(req.body?.finalOvers);
+    if (semiFinalOvers === "invalid" || finalOvers === "invalid") {
+      res.status(400).json({ message: "Playoff overs must be a whole number from 1 to 100" });
+      return;
+    }
+
     const tournament = new Tournament({
       organizer: new Types.ObjectId(userId),
       name,
@@ -1160,6 +1260,9 @@ export const createTournament = async (
           ? normalizeText(req.body?.customBallType)
           : undefined,
       oversPerMatch,
+      mapUrl,
+      semiFinalOvers,
+      finalOvers,
       format,
       squadMode,
       visibility,
@@ -1298,6 +1401,14 @@ export const updateTournament = async (
     if (req.body?.location !== undefined) {
       updates.location = normalizeText(req.body.location);
     }
+    if (req.body?.mapUrl !== undefined) {
+      const mapUrl = parseMapUrl(req.body.mapUrl);
+      if (mapUrl === "invalid") {
+        res.status(400).json({ message: "Paste a Google Maps link for the venue (from Share in Google Maps)" });
+        return;
+      }
+      (updates as Record<string, unknown>).mapUrl = mapUrl ?? null;
+    }
     const logo = await applyTournamentLogo(tournament, req.body);
     if (logo.problem) {
       res.status(400).json({ message: logo.problem });
@@ -1310,6 +1421,16 @@ export const updateTournament = async (
         return;
       }
       updates.oversPerMatch = oversPerMatch;
+    }
+    for (const field of ["semiFinalOvers", "finalOvers"] as const) {
+      if (req.body?.[field] === undefined) continue;
+      const overs = parsePlayoffOvers(req.body[field]);
+      if (overs === "invalid") {
+        res.status(400).json({ message: "Playoff overs must be a whole number from 1 to 100" });
+        return;
+      }
+      // undefined clears it (back to the regular overs).
+      (updates as Record<string, unknown>)[field] = overs ?? null;
     }
     if (req.body?.format !== undefined) {
       if (!isTournamentFormat(req.body.format)) {
@@ -1831,6 +1952,33 @@ export const startTournamentMatch = async (
     }
 
     const pairKey = buildPairKey(team1Id, team2Id);
+
+    // Playoffs: the client sends which slot (SF1, SF2, F) it's starting.
+    const requestedSlot = normalizeText(req.body?.playoffSlot);
+    if (requestedSlot && !PLAYOFF_SLOTS.includes(requestedSlot as PlayoffSlot)) {
+      res.status(400).json({ message: "Unknown playoff match" });
+      return;
+    }
+    const playoffSlot = requestedSlot ? (requestedSlot as PlayoffSlot) : undefined;
+    const stage: TournamentMatchStage = !playoffSlot
+      ? "league"
+      : playoffSlot === "F"
+        ? "final"
+        : "semi_final";
+    if (playoffSlot) {
+      const slotDone = await TournamentMatch.exists({
+        tournament: tournament._id,
+        playoffSlot,
+        status: "completed",
+      });
+      if (slotDone) {
+        res.status(400).json({
+          message: playoffSlot === "F" ? "The final has already been played" : "This semi-final has already been played",
+        });
+        return;
+      }
+    }
+
     const tossWinnerTeamId = getValidMatchTeamId(
       req.body?.tossWinnerTeamId,
       team1Id,
@@ -1855,11 +2003,19 @@ export const startTournamentMatch = async (
     let match = await TournamentMatch.findOne({
       tournament: tournament._id,
       organizer: new Types.ObjectId(userId),
-      pairKey,
       status: { $ne: "completed" },
+      ...(playoffSlot
+        ? { playoffSlot }
+        : { pairKey, stage: { $in: ["league", null] } }),
     });
 
     if (match) {
+      // A playoff's teams can still be changed until it's completed.
+      if (playoffSlot && match.pairKey !== pairKey) {
+        match.team1 = new Types.ObjectId(team1Id);
+        match.team2 = new Types.ObjectId(team2Id);
+        match.pairKey = pairKey;
+      }
       match.status = "in_progress";
       match.startedAt = match.startedAt ?? startedAt;
       match.scorerMatchId =
@@ -1885,6 +2041,8 @@ export const startTournamentMatch = async (
         team1: new Types.ObjectId(team1Id),
         team2: new Types.ObjectId(team2Id),
         pairKey,
+        stage,
+        playoffSlot,
         status: "in_progress",
         scorerMatchId:
           normalizeText(req.body?.scorerMatchId) ||
@@ -2055,6 +2213,7 @@ export const completeTournamentMatchFromSavedMatch = async (
   match.snapshot = buildMatchStatSource(body);
   match.startedAt = match.startedAt ?? new Date();
   match.completedAt = new Date();
+  await applyAutoManOfTheMatch(match);
 
   await match.save();
 
@@ -2192,6 +2351,7 @@ export const completeTournamentMatch = async (
     match.snapshot = statSource;
     match.startedAt = match.startedAt ?? new Date();
     match.completedAt = new Date();
+    await applyAutoManOfTheMatch(match);
 
     await match.save();
 
@@ -2221,5 +2381,136 @@ export const completeTournamentMatch = async (
   } catch (error) {
     console.error("Complete tournament match error", error);
     res.status(500).json({ message: "Unable to complete match" });
+  }
+};
+
+/** Reads { name, teamId, playerId?, summary? } from a request; null clears the award. */
+const parseAwardBody = (
+  body: any,
+  teamIds: string[],
+): { award: IPlayerAward | null } | { error: string } => {
+  const name = normalizeText(body?.name);
+  if (!name) return { award: null };
+  const teamId = normalizeText(body?.teamId);
+  if (!teamIds.includes(teamId)) {
+    return { error: "Pick a player from one of the tournament's teams" };
+  }
+  return {
+    award: {
+      name,
+      teamId: new Types.ObjectId(teamId),
+      playerId: normalizeOptionalText(body?.playerId),
+      summary: normalizeOptionalText(body?.summary),
+      auto: false,
+    },
+  };
+};
+
+/**
+ * GET /tournaments/:tournamentId/awards
+ * Ranked Man of the Match candidates for each completed match, and Man of the
+ * Tournament candidates across all completed matches (top 5 each).
+ */
+export const getTournamentAwards = async (
+  req: AuthenticatedRequest,
+  res: Response,
+): Promise<void> => {
+  try {
+    const userId = ensureAuthenticated(req, res);
+    if (!userId) return;
+    const tournament = await findOwnedTournament(req.params.tournamentId, userId);
+    if (!tournament) {
+      res.status(404).json({ message: "Tournament not found" });
+      return;
+    }
+    const [teams, matches] = await Promise.all([
+      TournamentTeam.find({ tournament: tournament._id }),
+      TournamentMatch.find({ tournament: tournament._id, status: "completed" }).sort({ completedAt: 1 }),
+    ]);
+    const teamById = new Map(teams.map((team) => [String(team._id), team]));
+    const matchCandidates: Record<string, unknown[]> = {};
+    matches.forEach((match) => {
+      matchCandidates[String(match._id)] = rankMatchPerformers(match, teamById).slice(0, 5);
+    });
+    res.status(200).json({
+      matches: matchCandidates,
+      manOfTheTournament: rankTournamentPerformers(matches, teamById).slice(0, 5),
+    });
+  } catch (error) {
+    console.error("Get tournament awards error", error);
+    res.status(500).json({ message: "Unable to work out awards" });
+  }
+};
+
+/** PUT /tournaments/:tournamentId/matches/:matchId/man-of-the-match */
+export const setManOfTheMatch = async (
+  req: AuthenticatedRequest,
+  res: Response,
+): Promise<void> => {
+  try {
+    const userId = ensureAuthenticated(req, res);
+    if (!userId) return;
+    const tournament = await findOwnedTournament(req.params.tournamentId, userId);
+    if (!tournament) {
+      res.status(404).json({ message: "Tournament not found" });
+      return;
+    }
+    const matchId = normalizeText(req.params.matchId);
+    const match = Types.ObjectId.isValid(matchId)
+      ? await TournamentMatch.findOne({ _id: new Types.ObjectId(matchId), tournament: tournament._id })
+      : null;
+    if (!match) {
+      res.status(404).json({ message: "Match not found" });
+      return;
+    }
+    if (match.status !== "completed") {
+      res.status(400).json({ message: "Man of the Match can be set once the match is completed" });
+      return;
+    }
+    const parsed = parseAwardBody(req.body, [String(match.team1), String(match.team2)]);
+    if ("error" in parsed) {
+      res.status(400).json({ message: parsed.error });
+      return;
+    }
+    if (parsed.award) {
+      match.manOfTheMatch = parsed.award;
+    } else {
+      // Clearing goes back to the automatic pick.
+      match.manOfTheMatch = undefined;
+      await applyAutoManOfTheMatch(match);
+    }
+    await match.save();
+    res.status(200).json({ tournament: await serializeTournament(tournament, userId, true, true) });
+  } catch (error) {
+    console.error("Set man of the match error", error);
+    res.status(500).json({ message: "Unable to save Man of the Match" });
+  }
+};
+
+/** PUT /tournaments/:tournamentId/man-of-the-tournament */
+export const setManOfTheTournament = async (
+  req: AuthenticatedRequest,
+  res: Response,
+): Promise<void> => {
+  try {
+    const userId = ensureAuthenticated(req, res);
+    if (!userId) return;
+    const tournament = await findOwnedTournament(req.params.tournamentId, userId);
+    if (!tournament) {
+      res.status(404).json({ message: "Tournament not found" });
+      return;
+    }
+    const teams = await TournamentTeam.find({ tournament: tournament._id }).select("_id");
+    const parsed = parseAwardBody(req.body, teams.map((team) => String(team._id)));
+    if ("error" in parsed) {
+      res.status(400).json({ message: parsed.error });
+      return;
+    }
+    tournament.manOfTheTournament = parsed.award ?? undefined;
+    await tournament.save();
+    res.status(200).json({ tournament: await serializeTournament(tournament, userId, true, true) });
+  } catch (error) {
+    console.error("Set man of the tournament error", error);
+    res.status(500).json({ message: "Unable to save Man of the Tournament" });
   }
 };

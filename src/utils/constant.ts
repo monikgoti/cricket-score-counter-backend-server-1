@@ -8,6 +8,8 @@ export const SocketIOEvents = {
   LIVE_UPDATES: "LIVE_UPDATES",
   HOME_PAGE_VIEW: "HOME_PAGE_VIEW",
   ACTIVE_USERS_COUNT: "ACTIVE_USERS_COUNT",
+  /** { gameId, status: "live" | "scorer_offline" | "ended" | "not_found", reason? } */
+  GAME_STATUS: "GAME_STATUS",
 };
 export const SocketIOClientEvents = {
   GAME_JOIN: "GAME_JOIN",

@@ -4,6 +4,26 @@
 
 Create `.env` from `.env.example` and replace `<db_password>` in `MONGODB_URI`.
 
+## App update prompt
+
+`GET /api/v1/app-config` (public) tells the Android and iOS apps which version
+is current. The app shows a dismissible "Update available" card when it is
+older than the latest version, and a blocking "Update required" screen when it
+is older than the minimum version. Configure it with environment variables on
+the host, no code change needed:
+
+| Variable | Example | Meaning |
+| --- | --- | --- |
+| `APP_ANDROID_LATEST_VERSION` | `1.1.38` | Newest version live in Google Play |
+| `APP_ANDROID_MIN_VERSION` | `1.1.30` | Older Android installs must update |
+| `APP_IOS_LATEST_VERSION` | `1.0.4` | Newest version live in the App Store |
+| `APP_IOS_MIN_VERSION` | `1.0.0` | Older iOS installs must update |
+| `APP_ANDROID_STORE_URL` / `APP_IOS_STORE_URL` | | Optional store links |
+| `APP_UPDATE_MESSAGE` | `Live matches are here!` | Optional text in the prompt |
+
+Empty versions turn the prompt off. Set the latest version only after the
+build is approved and live in the store.
+
 ## Auth API
 
 ### Signup
