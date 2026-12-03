@@ -312,8 +312,44 @@ const clearScorerGrace = (gameId: string): boolean => {
   return true;
 };
 
+// ---- Stream overlay cards ------------------------------------------------
+// The scorer can put a card (match summary, batting card, "up next", ...) on
+// the /overlay page that streamers layer over their video. Only the socket
+// scoring the match may do this. The active card is remembered until it
+// expires, so an overlay that (re)connects mid-card still shows it.
+const OVERLAY_SCENE_KINDS = new Set(["summary", "batting", "bowling", "partnership", "next", "hide"]);
+type OverlayScene = {
+  id: string;
+  kind: string;
+  next?: { team1: string; team2: string; info: string };
+  expiresAt: number;
+};
+const overlayScenes = new Map<string, OverlayScene>();
+
+const cleanText = (value: unknown, max = 60): string =>
+  typeof value === "string" ? value.replace(/\s+/g, " ").trim().slice(0, max) : "";
+
+const overlayScenePayload = (gameId: string, scene: OverlayScene): string =>
+  JSON.stringify({
+    gameId,
+    id: scene.id,
+    kind: scene.kind,
+    remainingMs: Math.max(scene.expiresAt - Date.now(), 0),
+    ...(scene.next ? { next: scene.next } : {}),
+  });
+
+const activeOverlayScene = (gameId: string): OverlayScene | undefined => {
+  const scene = overlayScenes.get(gameId);
+  if (scene && scene.expiresAt <= Date.now()) {
+    overlayScenes.delete(gameId);
+    return undefined;
+  }
+  return scene;
+};
+
 const forgetGame = (gameId: string): void => {
   clearScorerGrace(gameId);
+  overlayScenes.delete(gameId);
   const pending = pendingGameBroadcasts.get(gameId);
   if (pending) {
     // Deliver the final state (e.g. the winning ball) before letting go.
@@ -381,6 +417,8 @@ io.on("connection", (socket: Socket) => {
       if (scorerGraceTimers.has(roomID)) {
         socket.emit(SocketIOEvents.GAME_STATUS, gameStatusPayload(roomID, "scorer_offline"));
       }
+      const scene = activeOverlayScene(roomID);
+      if (scene) socket.emit(SocketIOEvents.OVERLAY_SCENE, overlayScenePayload(roomID, scene));
     } else {
       // Nobody is scoring this code right now (finished, abandoned, or not
       // started yet). The scorer's own join lands here too and ignores it.
@@ -414,6 +452,37 @@ io.on("connection", (socket: Socket) => {
         if (clearScorerGrace(gameId)) emitGameStatus(gameId, "live", undefined, socket.id);
         scheduleGameScoreBroadcast(gameId, socket.id);
       }
+    },
+  );
+
+  // Scorer: show a card on stream overlays (or hide the current one)
+  socket.on(
+    SocketIOClientEvents.OVERLAY_SCENE_SET,
+    (data: { gameId?: unknown; kind?: unknown; seconds?: unknown; next?: Record<string, unknown> }) => {
+      const gameId = typeof data?.gameId === "string" ? data.gameId : "";
+      const kind = typeof data?.kind === "string" ? data.kind : "";
+      if (!gameId || !OVERLAY_SCENE_KINDS.has(kind)) return;
+      const isScorer =
+        lastGameSender.get(gameId) === socket.id || gameScoresClient.get(socket.id) === gameId;
+      if (!isScorer) return;
+      const seconds = Math.min(Math.max(Number(data.seconds) || 20, 5), 3600);
+      const scene: OverlayScene = {
+        id: `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`,
+        kind,
+        expiresAt: kind === "hide" ? Date.now() : Date.now() + seconds * 1000,
+        ...(kind === "next"
+          ? {
+              next: {
+                team1: cleanText(data.next?.team1),
+                team2: cleanText(data.next?.team2),
+                info: cleanText(data.next?.info, 80),
+              },
+            }
+          : {}),
+      };
+      if (kind === "hide") overlayScenes.delete(gameId);
+      else overlayScenes.set(gameId, scene);
+      socket.to(gameId).emit(SocketIOEvents.OVERLAY_SCENE, overlayScenePayload(gameId, scene));
     },
   );
 
