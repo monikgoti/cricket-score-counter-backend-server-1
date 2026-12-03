@@ -318,7 +318,7 @@ const clearScorerGrace = (gameId: string): boolean => {
 // the /overlay page that streamers layer over their video. Only the socket
 // scoring the match may do this. The active card is remembered until it
 // expires, so an overlay that (re)connects mid-card still shows it.
-const OVERLAY_SCENE_KINDS = new Set(["summary", "batting", "bowling", "partnership", "next", "hide"]);
+const OVERLAY_SCENE_KINDS = new Set(["summary", "batting", "bowling", "partnership", "next", "fixtures", "hide"]);
 type OverlayScene = {
   id: string;
   kind: string;
