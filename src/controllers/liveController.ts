@@ -3,6 +3,9 @@ import { TournamentMatch } from "../models/TournamentMatch";
 import { Tournament } from "../models/Tournament";
 import { TournamentTeam } from "../models/TournamentTeam";
 import { isTournamentLiveCode } from "../utils/liveCode";
+import type { AuthenticatedRequest } from "../middleware/authMiddleware";
+import { getGameOwner } from "../utils/socketState";
+import { isGameCode, isValidOverlayKey, normalizeGameCode, overlayKeyFor } from "../utils/overlayKey";
 
 /**
  * GET /api/v1/live/:code — public, no login.
@@ -64,4 +67,46 @@ export const getLiveMatch = async (req: Request, res: Response): Promise<void> =
     console.error("getLiveMatch failed", error);
     res.status(500).json({ message: "Unable to load match" });
   }
+};
+
+/**
+ * POST /api/v1/live/:code/overlay-key — signed in.
+ *
+ * The private key for this match's stream overlay link. Only for the account
+ * scoring the match right now (on any device) or, for tournament matches,
+ * the tournament's organizer.
+ */
+export const createOverlayKey = async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+  try {
+    const code = normalizeGameCode(req.params.code);
+    const userId = req.user?.id;
+    if (!userId || !isGameCode(code)) {
+      res.status(404).json({ message: "Match not found" });
+      return;
+    }
+    let allowed = getGameOwner(code) === userId;
+    if (!allowed && isTournamentLiveCode(code)) {
+      const match = await TournamentMatch.findOne({ liveCode: code }).select("organizer").lean();
+      allowed = Boolean(match && String(match.organizer) === userId);
+    }
+    if (!allowed) {
+      res.status(403).json({
+        message:
+          "Only the person scoring this match, signed in with the same account, or the tournament organizer can get its overlay link.",
+      });
+      return;
+    }
+    res.setHeader("Cache-Control", "no-store");
+    res.status(200).json({ key: overlayKeyFor(code) });
+  } catch (error) {
+    console.error("createOverlayKey failed", error);
+    res.status(500).json({ message: "Unable to create the overlay link" });
+  }
+};
+
+/** GET /api/v1/live/:code/overlay-key/check?key=… — public: is this overlay link valid? */
+export const checkOverlayKey = (req: Request, res: Response): void => {
+  const code = normalizeGameCode(req.params.code);
+  res.setHeader("Cache-Control", "no-store");
+  res.status(200).json({ valid: isValidOverlayKey(code, req.query.key) });
 };

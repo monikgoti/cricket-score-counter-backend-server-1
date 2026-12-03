@@ -20,7 +20,8 @@ import tournamentRoutes from "./routes/tournamentRoutes";
 import exploreRoutes from "./routes/exploreRoutes";
 import { getAppConfig } from "./controllers/appConfigController";
 import { SocketIOClientEvents, SocketIOEvents } from "./utils/constant";
-import { setSocketServer } from "./utils/socketState";
+import { getSocketUser, setGameOwner, setSocketServer, setSocketUser } from "./utils/socketState";
+import { verifyTokenWithRefresh } from "./utils/jwt";
 import { forgetLiveGame, markLiveGameOffline, setLiveGamesProvider, touchLiveGame } from "./utils/liveGames";
 import { Socket, Server as SocketIOServer } from "socket.io";
 
@@ -350,6 +351,7 @@ const activeOverlayScene = (gameId: string): OverlayScene | undefined => {
 const forgetGame = (gameId: string): void => {
   clearScorerGrace(gameId);
   overlayScenes.delete(gameId);
+  setGameOwner(gameId, null);
   const pending = pendingGameBroadcasts.get(gameId);
   if (pending) {
     // Deliver the final state (e.g. the winning ball) before letting go.
@@ -448,12 +450,31 @@ io.on("connection", (socket: Socket) => {
         gameScores.set(gameId, data);
         touchLiveGame(gameId);
         gameScoresClient.set(socket.id, gameId);
+        // A signed-in scorer owns the match (for its private overlay link).
+        const scorerUser = getSocketUser(socket.id);
+        if (scorerUser) setGameOwner(gameId, scorerUser);
         // The scorer is back (refresh, reconnect): tell waiting viewers.
         if (clearScorerGrace(gameId)) emitGameStatus(gameId, "live", undefined, socket.id);
         scheduleGameScoreBroadcast(gameId, socket.id);
       }
     },
   );
+
+  // Scorer's app: which signed-in account this is ("" when signed out)
+  socket.on(SocketIOClientEvents.SOCKET_AUTH, (token: unknown) => {
+    let userId: string | null = null;
+    if (typeof token === "string" && token && process.env.JWT_SECRET) {
+      try {
+        const result = verifyTokenWithRefresh(token);
+        if (result.status === "valid") userId = result.userId;
+      } catch {
+        userId = null;
+      }
+    }
+    setSocketUser(socket.id, userId);
+    const gameId = gameScoresClient.get(socket.id);
+    if (userId && gameId && lastGameSender.get(gameId) === socket.id) setGameOwner(gameId, userId);
+  });
 
   // Scorer: show a card on stream overlays (or hide the current one)
   socket.on(
@@ -504,6 +525,7 @@ io.on("connection", (socket: Socket) => {
   });
 
   socket.on("disconnect", (reason) => {
+    setSocketUser(socket.id, null);
     const gameId = gameScoresClient.get(socket.id);
     gameScoresClient.delete(socket.id);
     // Only the socket currently scoring the match counts; a stale socket of
