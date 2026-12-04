@@ -122,18 +122,56 @@ const tournamentSummary = (t: Pick<ITournament, "_id" | "name" | "organizerName"
   visibility: tournamentVisibilityOf(t),
 });
 
-/** GET /api/v1/explore/tournaments?q=&status=&page=&limit= — public tournaments only. */
+/** Explore's date-based tournament groups (see ?when= below). */
+const TOURNAMENT_WHEN = ["live", "upcoming", "recent"] as const;
+type TournamentWhen = (typeof TOURNAMENT_WHEN)[number];
+
+/**
+ * GET /api/v1/explore/tournaments?q=&when=&status=&page=&limit= — public tournaments only.
+ * when=live|upcoming|recent groups by the tournament's dates, whatever its
+ * status: live = started and not yet over, upcoming = starts after today,
+ * recent = ended before today with at least one match completed. Dates are stored as UTC midnight of the day,
+ * so days are compared in UTC. ?status= is kept for older app builds.
+ * Every list leaves out tournaments with no matches scheduled.
+ */
 export const exploreTournaments = async (req: AuthenticatedRequest, res: Response) => {
   try {
     const q = text(req.query.q, 60);
     const pagination = parsePagination(req.query as Record<string, unknown>, { limit: 20 });
     // Tournaments saved before visibility existed have no value and count as public.
     const filter: Record<string, unknown> = { visibility: { $in: ["public", null] } };
-    if ((TOURNAMENT_STATUSES as readonly string[]).includes(String(req.query.status))) {
-      filter.status = req.query.status;
+    const status = String(req.query.status ?? "");
+    const whenParam = String(req.query.when ?? "");
+    const when: TournamentWhen | "" = (TOURNAMENT_WHEN as readonly string[]).includes(whenParam)
+      ? (whenParam as TournamentWhen)
+      : "";
+    const startOfToday = new Date();
+    startOfToday.setUTCHours(0, 0, 0, 0);
+    const startOfTomorrow = new Date(startOfToday.getTime() + 24 * 60 * 60 * 1000);
+    if (when === "live") {
+      filter.startDate = { $lt: startOfTomorrow };
+      filter.endDate = { $gte: startOfToday };
+    } else if (when === "upcoming") {
+      filter.startDate = { $gte: startOfTomorrow };
+    } else if (when === "recent") {
+      filter.endDate = { $lt: startOfToday };
+      // Only tournaments that actually got played: at least one completed match.
+      filter._id = { $in: await TournamentMatch.distinct("tournament", { status: "completed" }) };
+    } else if ((TOURNAMENT_STATUSES as readonly string[]).includes(status)) {
+      filter.status = status;
+      if (status === "draft") {
+        // Drafts whose dates haven't passed (an abandoned draft from last
+        // month isn't "upcoming").
+        filter.endDate = { $gte: startOfToday };
+      }
     } else {
       // Drafts usually have no teams or matches yet: keep them off the list.
       filter.status = { $ne: "draft" };
+    }
+    if (!filter._id) {
+      // Only list tournaments that have at least one match scheduled
+      // (recent, above, already needs a completed one).
+      filter._id = { $in: await TournamentMatch.distinct("tournament") };
     }
     if (q.length >= 2) {
       const pattern = new RegExp(escapeRegExp(q), "i");
@@ -143,8 +181,26 @@ export const exploreTournaments = async (req: AuthenticatedRequest, res: Respons
       Tournament.countDocuments(filter),
       Tournament.find(filter)
         .select("name organizerName location startDate endDate logoUrl status format ballType customBallType oversPerMatch visibility")
-        // No search: newest tournaments first; a search groups by status.
-        .sort(q.length >= 2 ? { status: 1, startDate: -1 } : { createdAt: -1 })
+        // Upcoming: soonest first. Recent: most recently finished first.
+        // Live: most recently started first. Otherwise a search groups by
+        // status, and no search lists the newest first.
+        .sort(
+          when === "upcoming"
+            ? { startDate: 1, createdAt: -1 }
+            : when === "recent"
+              ? { endDate: -1, createdAt: -1 }
+              : when === "live"
+                ? { startDate: -1, createdAt: -1 }
+                : q.length >= 2
+            ? { status: 1, startDate: -1 }
+            : status === "draft"
+              ? { startDate: 1, createdAt: -1 }
+              : status === "completed"
+                ? { endDate: -1, createdAt: -1 }
+                : status === "active"
+                  ? { startDate: -1, createdAt: -1 }
+                  : { createdAt: -1 },
+        )
         .skip(pagination.skip)
         .limit(pagination.limit)
         .lean(),

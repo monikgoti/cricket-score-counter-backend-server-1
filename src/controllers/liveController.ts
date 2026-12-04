@@ -7,6 +7,7 @@ import { isTournamentLiveCode } from "../utils/liveCode";
 import type { AuthenticatedRequest } from "../middleware/authMiddleware";
 import { getGameOwner } from "../utils/socketState";
 import { getLiveGames } from "../utils/liveGames";
+import { isAdminEmail } from "../middleware/authMiddleware";
 import { isGameCode, isValidOverlayKey, normalizeGameCode, overlayKeyFor } from "../utils/overlayKey";
 
 /**
@@ -135,7 +136,8 @@ const matchHasPlayers = async (code: string): Promise<boolean> => {
  *
  * The private key for this match's stream overlay link. Only for the account
  * scoring the match right now (on any device) or, for tournament matches,
- * the tournament's organizer.
+ * the tournament's organizer, plus platform admins (ADMIN_EMAILS) for any
+ * match.
  */
 export const createOverlayKey = async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   try {
@@ -145,7 +147,7 @@ export const createOverlayKey = async (req: AuthenticatedRequest, res: Response)
       res.status(404).json({ message: "Match not found" });
       return;
     }
-    let allowed = getGameOwner(code) === userId;
+    let allowed = isAdminEmail(req.user?.email) || getGameOwner(code) === userId;
     if (!allowed && isTournamentLiveCode(code)) {
       const match = await TournamentMatch.findOne({ liveCode: code }).select("organizer").lean();
       allowed = Boolean(match && String(match.organizer) === userId);

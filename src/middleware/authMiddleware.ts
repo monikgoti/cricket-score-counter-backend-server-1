@@ -111,13 +111,16 @@ const ADMIN_EMAILS = (
   .map((email) => email.trim().toLowerCase())
   .filter(Boolean);
 
+/** Whether this email is a platform admin (ADMIN_EMAILS). */
+export const isAdminEmail = (email: string | null | undefined): boolean =>
+  Boolean(email && ADMIN_EMAILS.includes(email.trim().toLowerCase()));
+
 export const requireAdmin = (
   req: AuthenticatedRequest,
   res: Response,
   next: NextFunction,
 ): void => {
-  const email = req.user?.email?.toLowerCase();
-  if (!email || !ADMIN_EMAILS.includes(email)) {
+  if (!isAdminEmail(req.user?.email)) {
     res.status(403).json({ message: "Forbidden" });
     return;
   }
