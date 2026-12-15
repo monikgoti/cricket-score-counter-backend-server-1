@@ -24,6 +24,8 @@ import {
   type CareerMatchRow,
   type CareerPartnership,
 } from "../utils/careerInsights";
+import { sumMvp } from "../utils/mvpPoints";
+import { computePlayerBallDetail, computeProInsights, type PlayerBallDetail } from "../utils/proInsights";
 
 // Upper bound on friendly (saved) matches scanned for one career profile, so
 // a very active scorer can't make this endpoint unboundedly expensive.
@@ -119,7 +121,50 @@ export interface CareerViewer {
   isOwner?: boolean;
 }
 
-type CareerRow = CareerMatchRow & { sortTime: number };
+type CareerRow = CareerMatchRow & {
+  sortTime: number;
+  detail?: PlayerBallDetail | null;
+  /** Ball the match was played with ("unknown" for older friendly matches). */
+  ballType: BallKind;
+  /** Overs per innings bucket. */
+  length: LengthKind;
+};
+
+export type BallKind = "tennis" | "leather" | "other" | "unknown";
+export type LengthKind = "short" | "t20" | "long" | "unknown";
+export const BALL_KINDS: readonly BallKind[] = ["tennis", "leather", "other", "unknown"];
+export const LENGTH_KINDS: readonly LengthKind[] = ["short", "t20", "long", "unknown"];
+
+export interface CareerFilters {
+  ball?: BallKind;
+  length?: LengthKind;
+}
+
+const ballKindOf = (value: unknown): BallKind => {
+  const v = typeof value === "string" ? value.toLowerCase() : "";
+  if (v === "tennis") return "tennis";
+  if (v === "leather") return "leather";
+  if (v === "custom" || v === "other") return "other";
+  return "unknown";
+};
+
+/** Up to 10 overs, 11–20 overs, or more, from the snapshot (or the tournament's overs). */
+const lengthKindOf = (snapshot: SnapshotLike | null | undefined, fallbackOvers?: number): LengthKind => {
+  const raw = (snapshot ?? {}) as Record<string, unknown>;
+  const bpo = raw.matchLengthMode === "balls" ? 5 : 6;
+  const balls = Number(raw.totalBalls) || Number(raw.targetOvers) * 6 || 0;
+  const overs = balls > 0 ? balls / bpo : Number(fallbackOvers) || 0;
+  if (!overs) return "unknown";
+  if (overs <= 10) return "short";
+  if (overs <= 20) return "t20";
+  return "long";
+};
+
+export const parseCareerFilters = (query: Record<string, unknown>): CareerFilters => {
+  const ball = typeof query.ball === "string" && (BALL_KINDS as readonly string[]).includes(query.ball) ? (query.ball as BallKind) : undefined;
+  const length = typeof query.length === "string" && (LENGTH_KINDS as readonly string[]).includes(query.length) ? (query.length as LengthKind) : undefined;
+  return { ball, length };
+};
 
 /**
  * Career statistics for one player identity, across every tournament they
@@ -129,8 +174,12 @@ type CareerRow = CareerMatchRow & { sortTime: number };
  * Matches from private tournaments are only included when the viewer owns
  * the profile, organized that tournament, or played in it.
  */
-export const computePlayerCareer = async (playerObjectId: Types.ObjectId, viewer: CareerViewer = {}) => {
-  const rows: CareerRow[] = [];
+export const computePlayerCareer = async (
+  playerObjectId: Types.ObjectId,
+  viewer: CareerViewer = {},
+  filters: CareerFilters = {},
+) => {
+  let rows: CareerRow[] = [];
 
   // ---- Tournament matches -------------------------------------------
   const playerTeams = await TournamentTeam.find({ "players.playerId": playerObjectId })
@@ -145,7 +194,7 @@ export const computePlayerCareer = async (playerObjectId: Types.ObjectId, viewer
   });
   const allTournamentIds = Array.from(new Set(playerTeams.map((t) => String(t.tournament))));
   const allTournaments = await Tournament.find({ _id: { $in: allTournamentIds } })
-    .select("name logoUrl startDate endDate status organizer visibility")
+    .select("name logoUrl startDate endDate status organizer visibility ballType oversPerMatch")
     .lean();
   const allowed = viewer.isOwner
     ? new Set(allTournaments.map((t) => String(t._id)))
@@ -188,10 +237,8 @@ export const computePlayerCareer = async (playerObjectId: Types.ObjectId, viewer
     const perf = getPlayerPerformance(snapshot, ownTeamName, playerName, innings);
     if (!perf) return;
     const tournamentId = String(match.tournament);
-    const bucket = perTournament.get(tournamentId) ?? { teamName: ownTeamName, perfs: [] };
-    bucket.perfs.push(perf);
-    perTournament.set(tournamentId, bucket);
     const date = match.completedAt ?? match.updatedAt;
+    const t = tournamentById.get(tournamentId) as { ballType?: string; oversPerMatch?: number } | undefined;
     rows.push({
       matchId: String(match._id),
       source: "tournament",
@@ -203,6 +250,9 @@ export const computePlayerCareer = async (playerObjectId: Types.ObjectId, viewer
       tournamentName: tournamentById.get(tournamentId)?.name ?? "",
       perf,
       partnerships: partnershipsFor(innings, ownTeamName, playerName),
+      detail: computePlayerBallDetail(snapshot, ownTeamName, playerName),
+      ballType: ballKindOf(t?.ballType),
+      length: lengthKindOf(snapshot, t?.oversPerMatch),
     });
   });
 
@@ -246,9 +296,27 @@ export const computePlayerCareer = async (playerObjectId: Types.ObjectId, viewer
         opponent: perf.opponent,
         perf,
         partnerships: partnershipsFor(innings, link.teamName, link.playerName),
+        detail: computePlayerBallDetail(snapshot, link.teamName, link.playerName),
+        ballType: ballKindOf((snapshot as Record<string, unknown>)?.ballType),
+        length: lengthKindOf(snapshot),
       });
     });
   }
+
+  // Ball type and match length: counts before filtering (for the filter
+  // chips), then keep only the matches asked for.
+  const available = {
+    ball: Object.fromEntries(BALL_KINDS.map((k) => [k, rows.filter((r) => r.ballType === k).length])) as Record<BallKind, number>,
+    length: Object.fromEntries(LENGTH_KINDS.map((k) => [k, rows.filter((r) => r.length === k).length])) as Record<LengthKind, number>,
+  };
+  if (filters.ball) rows = rows.filter((r) => r.ballType === filters.ball);
+  if (filters.length) rows = rows.filter((r) => r.length === filters.length);
+  rows.forEach((r) => {
+    if (r.source !== "tournament" || !r.tournamentId) return;
+    const bucket = perTournament.get(r.tournamentId) ?? { teamName: r.team, perfs: [] };
+    bucket.perfs.push(r.perf);
+    perTournament.set(r.tournamentId, bucket);
+  });
 
   rows.sort((a, b) => b.sortTime - a.sortTime);
   const tournamentRows = rows.filter((r) => r.source === "tournament");
@@ -257,10 +325,15 @@ export const computePlayerCareer = async (playerObjectId: Types.ObjectId, viewer
     tournaments.filter((t) => tournamentVisibilityOf(t) === "private").map((t) => String(t._id)),
   );
 
+  const overall = aggregatePerformances(rows.map((r) => r.perf), { wagon: true });
+  const tournament = aggregatePerformances(tournamentRows.map((r) => r.perf), { wagon: true });
+  const friendly = aggregatePerformances(friendlyRows.map((r) => r.perf), { wagon: true });
+
   return {
-    overall: aggregatePerformances(rows.map((r) => r.perf)),
-    tournament: aggregatePerformances(tournamentRows.map((r) => r.perf)),
-    friendly: aggregatePerformances(friendlyRows.map((r) => r.perf)),
+    filters: { ball: filters.ball ?? null, length: filters.length ?? null, available },
+    overall,
+    tournament,
+    friendly,
     tournaments: Array.from(perTournament.entries())
       .map(([tournamentId, bucket]) => {
         const t = tournamentById.get(tournamentId);
@@ -277,10 +350,11 @@ export const computePlayerCareer = async (playerObjectId: Types.ObjectId, viewer
       })
       .sort((a, b) => b.startDate.localeCompare(a.startDate)),
     recentMatches: rows.slice(0, RECENT_MATCHES_LIMIT).map(
-      ({ perf, sortTime, partnerships, ...row }): RecentMatchRow => ({
+      ({ perf, sortTime, partnerships, detail, ballType: _ball, length: _length, ...row }): RecentMatchRow => ({
         ...row,
         result: perf.result,
-        batting: perf.batting,
+        // Shot directions are summed into the wagon wheel above; not repeated per match.
+        batting: perf.batting ? { ...perf.batting, shots: undefined } : undefined,
         bowling: perf.bowling,
         fielding: perf.fielding,
       }),
@@ -290,6 +364,12 @@ export const computePlayerCareer = async (playerObjectId: Types.ObjectId, viewer
       overall: computeCareerInsights(rows),
       tournament: computeCareerInsights(tournamentRows),
       friendly: computeCareerInsights(friendlyRows),
+    },
+    /** Premium analytics: phases, set vs chase, matchups, form, notes. */
+    proInsights: {
+      overall: computeProInsights(rows, overall.wagon),
+      tournament: computeProInsights(tournamentRows, tournament.wagon),
+      friendly: computeProInsights(friendlyRows, friendly.wagon),
     },
     privacy: {
       /** Matches from private tournaments: only the owner (and people in them) see these. */
@@ -344,7 +424,8 @@ export const getPlayerCareerStats = async (
       return;
     }
 
-    const cacheKey = `${String(identity._id)}:${String(playerObjectId)}`;
+    const filters = parseCareerFilters(req.query as Record<string, unknown>);
+    const cacheKey = `${String(identity._id)}:${String(playerObjectId)}:${filters.ball ?? ""}:${filters.length ?? ""}`;
     if (!viewerId) {
       const cached = readAnonCache(cacheKey);
       if (cached) {
@@ -354,7 +435,7 @@ export const getPlayerCareerStats = async (
       }
     }
 
-    const career = await computePlayerCareer(identity._id as Types.ObjectId, { userId: viewerId, isOwner });
+    const career = await computePlayerCareer(identity._id as Types.ObjectId, { userId: viewerId, isOwner }, filters);
     const body = {
       player: {
         ...serializePublicPlayer(identity),
@@ -411,6 +492,9 @@ export const computeTournamentPlayerStats = async (
   const topInnings: Array<Record<string, unknown> & { runs: number; balls: number }> = [];
   const bestBowling: Array<Record<string, unknown> & { wickets: number; runs: number }> = [];
   const partnerships: Array<Record<string, unknown> & { runs: number; balls: number }> = [];
+  // Boundary tracker: every four and six hit off the bat, by match and team.
+  const boundaryMatches: Array<{ matchId: string; team1: string; team2: string; fours: number; sixes: number; date: string | null }> = [];
+  const boundaryTeams = new Map<string, { teamId: string; teamName: string; fours: number; sixes: number }>();
 
   matches.forEach((match) => {
     const team1 = teamById.get(String(match.team1));
@@ -425,6 +509,37 @@ export const computeTournamentPlayerStats = async (
     if (!snapshot) return;
     const innings: InningsStats[] = extractInnings(snapshot);
     const matchId = String(match._id);
+
+    let matchFours = 0;
+    let matchSixes = 0;
+    const byTeam = (snapshot.recentEventsByTeams ?? {}) as Record<string, Record<string, unknown[]> | undefined>;
+    [team1, team2].forEach((team) => {
+      let fours = 0;
+      let sixes = 0;
+      Object.values(byTeam[team.name] ?? {}).forEach((list) =>
+        (Array.isArray(list) ? list : []).forEach((raw) => {
+          const e = raw as { type?: string; value?: unknown };
+          if (e?.type !== "run") return;
+          const v = Number(e.value);
+          if (v === 4) fours += 1;
+          if (v === 6) sixes += 1;
+        }),
+      );
+      matchFours += fours;
+      matchSixes += sixes;
+      const row = boundaryTeams.get(String(team._id)) ?? { teamId: String(team._id), teamName: team.name, fours: 0, sixes: 0 };
+      row.fours += fours;
+      row.sixes += sixes;
+      boundaryTeams.set(String(team._id), row);
+    });
+    boundaryMatches.push({
+      matchId,
+      team1: team1.name,
+      team2: team2.name,
+      fours: matchFours,
+      sixes: matchSixes,
+      date: match.completedAt ? new Date(match.completedAt).toISOString() : null,
+    });
 
     [team1, team2].forEach((team) => {
       (team.players ?? []).forEach((player) => {
@@ -483,6 +598,7 @@ export const computeTournamentPlayerStats = async (
       teamName: team.name,
       teamLogoUrl: team.logoUrl ?? "",
       stats: aggregatePerformances(perfsByPlayer.get(String(player._id)) ?? []),
+      mvp: sumMvp(perfsByPlayer.get(String(player._id)) ?? []),
     })),
   );
 
@@ -500,6 +616,24 @@ export const computeTournamentPlayerStats = async (
       partnerships: partnerships
         .sort((a, b) => b.runs - a.runs || a.balls - b.balls)
         .slice(0, LEADERBOARD_LIMIT),
+    },
+    boundaries: {
+      fours: boundaryMatches.reduce((n, m) => n + m.fours, 0),
+      sixes: boundaryMatches.reduce((n, m) => n + m.sixes, 0),
+      teams: [...boundaryTeams.values()].sort((a, b) => b.sixes * 6 + b.fours * 4 - (a.sixes * 6 + a.fours * 4)),
+      matches: boundaryMatches
+        .sort((a, b) => b.sixes + b.fours - (a.sixes + a.fours))
+        .slice(0, LEADERBOARD_LIMIT),
+      topSixHitters: players
+        .filter((p) => p.stats.batting.sixes > 0)
+        .sort((a, b) => b.stats.batting.sixes - a.stats.batting.sixes || b.stats.batting.fours - a.stats.batting.fours)
+        .slice(0, LEADERBOARD_LIMIT)
+        .map((p) => ({ playerKey: p.playerKey, playerId: p.playerId, name: p.name, teamName: p.teamName, sixes: p.stats.batting.sixes, fours: p.stats.batting.fours })),
+      topFourHitters: players
+        .filter((p) => p.stats.batting.fours > 0)
+        .sort((a, b) => b.stats.batting.fours - a.stats.batting.fours || b.stats.batting.sixes - a.stats.batting.sixes)
+        .slice(0, LEADERBOARD_LIMIT)
+        .map((p) => ({ playerKey: p.playerKey, playerId: p.playerId, name: p.name, teamName: p.teamName, sixes: p.stats.batting.sixes, fours: p.stats.batting.fours })),
     },
   };
 };

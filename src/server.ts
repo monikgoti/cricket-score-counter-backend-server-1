@@ -318,11 +318,13 @@ const clearScorerGrace = (gameId: string): boolean => {
 // the /overlay page that streamers layer over their video. Only the socket
 // scoring the match may do this. The active card is remembered until it
 // expires, so an overlay that (re)connects mid-card still shows it.
-const OVERLAY_SCENE_KINDS = new Set(["summary", "batting", "bowling", "partnership", "next", "fixtures", "hide"]);
+const OVERLAY_SCENE_KINDS = new Set(["summary", "batting", "bowling", "partnership", "next", "fixtures", "player", "hide"]);
 type OverlayScene = {
   id: string;
   kind: string;
   next?: { team1: string; team2: string; info: string };
+  /** "player" card: whose profile and stats to show. */
+  player?: { name: string; team: string };
   expiresAt: number;
 };
 const overlayScenes = new Map<string, OverlayScene>();
@@ -337,6 +339,7 @@ const overlayScenePayload = (gameId: string, scene: OverlayScene): string =>
     kind: scene.kind,
     remainingMs: Math.max(scene.expiresAt - Date.now(), 0),
     ...(scene.next ? { next: scene.next } : {}),
+    ...(scene.player ? { player: scene.player } : {}),
   });
 
 const activeOverlayScene = (gameId: string): OverlayScene | undefined => {
@@ -479,10 +482,21 @@ io.on("connection", (socket: Socket) => {
   // Scorer: show a card on stream overlays (or hide the current one)
   socket.on(
     SocketIOClientEvents.OVERLAY_SCENE_SET,
-    (data: { gameId?: unknown; kind?: unknown; seconds?: unknown; next?: Record<string, unknown> }) => {
+    (data: {
+      gameId?: unknown;
+      kind?: unknown;
+      seconds?: unknown;
+      next?: Record<string, unknown>;
+      player?: Record<string, unknown>;
+    }) => {
       const gameId = typeof data?.gameId === "string" ? data.gameId : "";
       const kind = typeof data?.kind === "string" ? data.kind : "";
       if (!gameId || !OVERLAY_SCENE_KINDS.has(kind)) return;
+      const player =
+        kind === "player"
+          ? { name: cleanText(data.player?.name), team: cleanText(data.player?.team, 80) }
+          : undefined;
+      if (player && !player.name) return;
       const isScorer =
         lastGameSender.get(gameId) === socket.id || gameScoresClient.get(socket.id) === gameId;
       if (!isScorer) return;
@@ -500,6 +514,7 @@ io.on("connection", (socket: Socket) => {
               },
             }
           : {}),
+        ...(player ? { player } : {}),
       };
       if (kind === "hide") overlayScenes.delete(gameId);
       else overlayScenes.set(gameId, scene);

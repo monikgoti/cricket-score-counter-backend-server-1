@@ -21,7 +21,116 @@ export interface StatEvent {
   outBatsman?: string;
   wicketType?: string;
   dismissalBy?: string;
+  /** Where the ball went (optional; only when the scorer tracks shots). */
+  shot?: ShotPoint;
 }
+
+// ---------------------------------------------------------------------------
+// Shot directions (wagon wheel)
+//
+// The scorer taps where a scoring shot went on a ground drawn as seen from
+// behind the wicketkeeper: the batter stands at (0, 0), y = 1 is straight
+// down the ground, y = -1 is behind the keeper, x = 1 is the right-hand
+// boundary. For a right-hander the off side is on the right; `lh` marks a
+// left-handed batter, whose off side is on the left.
+// ---------------------------------------------------------------------------
+
+export interface ShotPoint {
+  x: number;
+  y: number;
+  lh?: boolean;
+}
+
+/** A scoring shot with the batter's runs off it. */
+export interface WagonShot extends ShotPoint {
+  runs: number;
+}
+
+/** Eight 45-degree fielding zones, clockwise from straight on the off side. */
+export const SHOT_ZONES = [
+  "longOff",
+  "cover",
+  "point",
+  "thirdMan",
+  "fineLeg",
+  "squareLeg",
+  "midWicket",
+  "longOn",
+] as const;
+export type ShotZone = (typeof SHOT_ZONES)[number];
+
+export const SHOT_ZONE_LABELS: Record<ShotZone, string> = {
+  longOff: "Long off",
+  cover: "Cover",
+  point: "Point",
+  thirdMan: "Third man",
+  fineLeg: "Fine leg",
+  squareLeg: "Square leg",
+  midWicket: "Mid-wicket",
+  longOn: "Long on",
+};
+
+const OFF_SIDE_ZONES: ReadonlySet<ShotZone> = new Set<ShotZone>(["longOff", "cover", "point", "thirdMan"]);
+
+export const isValidShot = (value: unknown): value is ShotPoint => {
+  if (!value || typeof value !== "object") return false;
+  const { x, y } = value as { x?: unknown; y?: unknown };
+  return (
+    typeof x === "number" &&
+    typeof y === "number" &&
+    Number.isFinite(x) &&
+    Number.isFinite(y) &&
+    Math.abs(x) <= 1.5 &&
+    Math.abs(y) <= 1.5 &&
+    (x !== 0 || y !== 0)
+  );
+};
+
+/** The zone a shot went to, from the batter's side (left-handers mirrored). */
+export const shotZoneOf = (shot: ShotPoint): ShotZone => {
+  const x = shot.lh ? -shot.x : shot.x;
+  let deg = (Math.atan2(x, shot.y) * 180) / Math.PI;
+  if (deg < 0) deg += 360;
+  return SHOT_ZONES[Math.floor(deg / 45) % 8];
+};
+
+export const isOffSideZone = (zone: ShotZone) => OFF_SIDE_ZONES.has(zone);
+
+export interface WagonSummary {
+  shots: number;
+  runs: number;
+  zones: Record<ShotZone, { shots: number; runs: number }>;
+  offSideRuns: number;
+  legSideRuns: number;
+  /** The most recent shots, for drawing (capped). */
+  points: WagonShot[];
+}
+
+const roundCoord = (value: number) => Math.round(value * 1000) / 1000;
+
+/** Totals by zone and side for any list of shots. */
+export const summarizeShots = (shots: WagonShot[], maxPoints = 300): WagonSummary => {
+  const zones = Object.fromEntries(SHOT_ZONES.map((z) => [z, { shots: 0, runs: 0 }])) as WagonSummary["zones"];
+  let runs = 0;
+  let offSideRuns = 0;
+  let legSideRuns = 0;
+  shots.forEach((s) => {
+    const zone = shotZoneOf(s);
+    zones[zone].shots += 1;
+    zones[zone].runs += s.runs;
+    runs += s.runs;
+    if (isOffSideZone(zone)) offSideRuns += s.runs;
+    else legSideRuns += s.runs;
+  });
+  return {
+    shots: shots.length,
+    runs,
+    zones,
+    offSideRuns,
+    legSideRuns,
+    points: maxPoints > 0 ? shots.slice(-maxPoints) : [],
+  };
+};
 
 export type OversMap = { [over: string]: StatEvent[] | undefined };
 
@@ -37,6 +146,8 @@ export interface BattingLine {
   wicketType?: string;
   bowler?: string;
   fielder?: string;
+  /** Scoring shots with a recorded direction (absent when none). */
+  shots?: WagonShot[];
 }
 
 export interface BowlingLine {
@@ -225,6 +336,12 @@ export const computeInnings = (
         if (legal) {
           s.balls += 1;
           if (bRuns === 0) s.dots += 1;
+        }
+        if (e.type === "run" && bRuns > 0 && isValidShot(e.shot)) {
+          const shot: WagonShot = { x: roundCoord(e.shot.x), y: roundCoord(e.shot.y), runs: bRuns };
+          if (e.shot.lh) shot.lh = true;
+          if (!s.shots) s.shots = [];
+          s.shots.push(shot);
         }
 
         // Partnership tracking: a new stand starts whenever the pair changes.
@@ -431,7 +548,7 @@ export const getPlayerPerformance = (
     team,
     opponent,
     result,
-    batting: batting ? { ...batting } : undefined,
+    batting: batting ? { ...batting, ...(batting.shots ? { shots: [...batting.shots] } : {}) } : undefined,
     bowling:
       bowling && bowling.balls + bowling.wides + bowling.noBalls > 0
         ? { ...bowling, wicketTypes: { ...(bowling.wicketTypes ?? {}) } }
@@ -477,6 +594,8 @@ export interface CareerStats {
     fiveWickets: number;
   };
   fielding: { catches: number; runOuts: number };
+  /** Shot directions, when any were recorded. */
+  wagon?: WagonSummary;
 }
 
 const round = (value: number, places = 2) => {
@@ -501,10 +620,18 @@ export const emptyCareerStats = (): CareerStats => ({
   fielding: { catches: 0, runOuts: 0 },
 });
 
-/** Sums any number of match performances into career-style figures. */
-export const aggregatePerformances = (perfs: PlayerMatchPerformance[]): CareerStats => {
+/**
+ * Sums any number of match performances into career-style figures.
+ * `wagon` also totals shot directions (off by default: it is only needed for
+ * the headline career figures, not for every season or opponent split).
+ */
+export const aggregatePerformances = (
+  perfs: PlayerMatchPerformance[],
+  options: { wagon?: boolean } = {},
+): CareerStats => {
   const s = emptyCareerStats();
   let hasBest = false;
+  const shots: WagonShot[] = [];
   perfs.forEach((p) => {
     s.matches += 1;
     if (p.result === "won") s.wins += 1;
@@ -527,6 +654,7 @@ export const aggregatePerformances = (perfs: PlayerMatchPerformance[]): CareerSt
       else if (bat.runs >= 50) b.fifties += 1;
       else if (bat.runs >= 30) b.thirties += 1;
       if (bat.out && bat.runs === 0) b.ducks += 1;
+      if (options.wagon && bat.shots) shots.push(...bat.shots);
     }
     const bowl = p.bowling;
     if (bowl) {
@@ -560,5 +688,6 @@ export const aggregatePerformances = (perfs: PlayerMatchPerformance[]): CareerSt
   w.average = w.wickets > 0 ? round(w.runs / w.wickets) : null;
   w.economy = w.balls > 0 ? round((w.runs * 6) / w.balls) : null;
   w.strikeRate = w.wickets > 0 ? round(w.balls / w.wickets, 1) : null;
+  if (shots.length > 0) s.wagon = summarizeShots(shots);
   return s;
 };

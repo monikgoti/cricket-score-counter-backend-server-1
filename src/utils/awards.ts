@@ -7,6 +7,7 @@ import {
   normalizeName,
   type PlayerMatchPerformance,
 } from "./matchStats";
+import { mvpPoints } from "./mvpPoints";
 
 /**
  * Man of the Match / Man of the Tournament suggestions.
@@ -32,31 +33,8 @@ export interface AwardCandidate {
 
 const MOM_AWARD_BONUS = 15;
 
-export const performanceScore = (perf: PlayerMatchPerformance): number => {
-  let score = 0;
-  const bat = perf.batting;
-  if (bat) {
-    score += bat.runs + bat.fours + bat.sixes * 2;
-    if (bat.runs >= 50) score += 10;
-    if (bat.runs >= 100) score += 20;
-    // Reward quick scoring on a meaningful number of balls.
-    if (bat.balls >= 10) score += Math.max(-10, Math.min(15, (bat.runs - bat.balls) * 0.5));
-  }
-  const bowl = perf.bowling;
-  if (bowl) {
-    score += bowl.wickets * 25 + bowl.maidens * 12 + bowl.dots;
-    if (bowl.wickets >= 3) score += 10;
-    if (bowl.wickets >= 5) score += 15;
-    // Economy: under 7.5 an over helps, over 10 hurts (on 2+ overs).
-    if (bowl.balls >= 12) {
-      const perBall = bowl.runs / bowl.balls;
-      score += Math.max(-10, Math.min(15, (1.25 - perBall) * bowl.balls * 0.5));
-    }
-  }
-  score += perf.fielding.catches * 8 + perf.fielding.runOuts * 10;
-  if (perf.result === "won") score += 5;
-  return Math.round(score * 10) / 10;
-};
+/** Same formula as the MVP points shown in the app (utils/mvpPoints.ts). */
+export const performanceScore = (perf: PlayerMatchPerformance): number => mvpPoints(perf).total;
 
 const summaryOf = (runs: number, balls: number, wickets: number, conceded: number, bowled: boolean) =>
   [
