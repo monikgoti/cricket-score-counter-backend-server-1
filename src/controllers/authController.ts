@@ -1,6 +1,6 @@
 import bcrypt from "bcryptjs";
 import type { Request, Response } from "express";
-import type { AuthenticatedRequest } from "../middleware/authMiddleware";
+import { BANNED_MESSAGE, type AuthenticatedRequest } from "../middleware/authMiddleware";
 import { OtpVerification } from "../models/OtpVerification";
 import { User } from "../models/User";
 import { trackEvent } from "../utils/analytics";
@@ -81,6 +81,13 @@ const serializeUser = (user: {
   hasPassword: Boolean(user.password),
   emailVerified: user.emailVerified !== false,
 });
+
+/** A banned account gets no tokens: 403 with code "account_banned". */
+const rejectBanned = (res: Response, user: { bannedAt?: Date } | null | undefined): boolean => {
+  if (!user?.bannedAt) return false;
+  res.status(403).json({ message: BANNED_MESSAGE, code: "account_banned" });
+  return true;
+};
 
 const createAuthResponse = (
   message: string,
@@ -336,6 +343,8 @@ export const login = async (req: Request, res: Response): Promise<void> => {
       metadata: { provider: "password" },
     });
 
+    if (rejectBanned(res, user)) return;
+
     res.status(200).json(createAuthResponse("Login successful", user));
   } catch (error) {
     console.error("Login error", error);
@@ -446,6 +455,8 @@ export const googleLogin = async (
       userId: String(user._id),
       metadata: { provider: "google" },
     });
+
+    if (rejectBanned(res, user)) return;
 
     res.status(200).json(createAuthResponse("Google login successful", user));
   } catch (error) {
@@ -576,6 +587,8 @@ export const appleLogin = async (
       userId: String(user._id),
       metadata: { provider: "apple" },
     });
+
+    if (rejectBanned(res, user)) return;
 
     res.status(200).json(createAuthResponse("Apple login successful", user));
   } catch (error) {
@@ -821,6 +834,8 @@ export const verifyMobileOtp = async (
       metadata: { provider: "mobile" },
     });
 
+    if (rejectBanned(res, user)) return;
+
     res.status(200).json(createAuthResponse("Mobile login successful", user));
   } catch (error) {
     console.error("Verify mobile OTP error", error);
@@ -860,6 +875,8 @@ export const refreshToken = async (
       res.status(401).json({ message: "Invalid or expired refresh token" });
       return;
     }
+
+    if (rejectBanned(res, user)) return;
 
     res.status(200).json(createAuthResponse("Token refreshed", user));
   } catch (error) {
@@ -946,6 +963,8 @@ export const resetPassword = async (
     }
     await user.save();
 
+    if (rejectBanned(res, user)) return;
+
     res
       .status(200)
       .json(createAuthResponse("Password reset successful", user));
@@ -996,6 +1015,8 @@ export const verifyEmail = async (
       userId: String(user._id),
       metadata: { provider: "password", via: "email_verification" },
     });
+
+    if (rejectBanned(res, user)) return;
 
     res.status(200).json(createAuthResponse("Email verified", user));
   } catch (error) {

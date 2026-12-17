@@ -1007,6 +1007,7 @@ const serializeTournament = async (
     format: tournament.format,
     squadMode: tournament.squadMode ?? "teams_only",
     visibility: tournament.visibility ?? "public",
+    hiddenByAdmin: Boolean(tournament.hiddenByAdminAt),
     status: tournament.status,
     manOfTheTournament: serializeAward(tournament.manOfTheTournament, teamById),
     teamsCount,
@@ -1449,6 +1450,12 @@ export const updateTournament = async (
     if (req.body?.visibility !== undefined) {
       if (!isTournamentVisibility(req.body.visibility)) {
         res.status(400).json({ message: "Tournament visibility must be public, unlisted or private" });
+        return;
+      }
+      // An admin hid it: the organizer can't make it visible again (sending
+      // back the current value, as the edit form does, is fine).
+      if (tournament.hiddenByAdminAt && req.body.visibility !== tournament.visibility) {
+        res.status(403).json({ message: "An admin has hidden this tournament, so its visibility can't be changed for now." });
         return;
       }
       updates.visibility = req.body.visibility;

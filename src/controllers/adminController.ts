@@ -1,6 +1,6 @@
 import type { Response } from "express";
 import { Types } from "mongoose";
-import type { AuthenticatedRequest } from "../middleware/authMiddleware";
+import { isAdminEmail, type AuthenticatedRequest } from "../middleware/authMiddleware";
 import { User } from "../models/User";
 import { PlayerIdentity } from "../models/PlayerIdentity";
 import { Tournament } from "../models/Tournament";
@@ -11,6 +11,9 @@ import { buildPaginationMeta, parsePagination } from "../utils/pagination";
 import { getActiveUserCount } from "../utils/socketState";
 import { deleteBlobQuietly } from "../utils/blobStorage";
 import { recalculateTournamentStatistics } from "./tournamentController";
+import { endLiveGame, getLiveGames, LIVE_IDLE_MS } from "../utils/liveGames";
+import { getGameOwner } from "../utils/socketState";
+import { isTournamentLiveCode } from "../utils/liveCode";
 
 /*
  * Platform admin: every tournament, player and match across all accounts.
@@ -28,16 +31,23 @@ const DAY = 24 * 60 * 60 * 1000;
 const audit = (req: AuthenticatedRequest, action: string, details: Record<string, unknown>) =>
   console.info("[admin]", JSON.stringify({ admin: req.user?.email, action, ...details, at: new Date().toISOString() }));
 
-type Contact = { id: string; name: string; email: string; phone: string };
+type Contact = { id: string; name: string; email: string; phone: string; banned: boolean; isAdmin: boolean };
 
 const contactsFor = async (ids: unknown[]): Promise<Map<string, Contact>> => {
   const unique = [...new Set(ids.filter(Boolean).map(String))].filter((id) => Types.ObjectId.isValid(id));
   if (!unique.length) return new Map();
-  const users = await User.find({ _id: { $in: unique } }).select("name email phoneNumber").lean();
+  const users = await User.find({ _id: { $in: unique } }).select("name email phoneNumber bannedAt").lean();
   return new Map(
     users.map((u: any) => [
       String(u._id),
-      { id: String(u._id), name: u.name ?? "", email: u.email ?? "", phone: u.phoneNumber ?? "" },
+      {
+        id: String(u._id),
+        name: u.name ?? "",
+        email: u.email ?? "",
+        phone: u.phoneNumber ?? "",
+        banned: Boolean(u.bannedAt),
+        isAdmin: isAdminEmail(u.email),
+      },
     ]),
   );
 };
@@ -60,6 +70,8 @@ export const getOverview = async (_req: AuthenticatedRequest, res: Response) => 
       tournamentMatchesByStatus,
       friendlyByStatus,
       matchesThisWeek,
+      bannedUsers,
+      hiddenTournaments,
     ] = await Promise.all([
       User.countDocuments(),
       User.countDocuments({ createdAt: { $gte: weekAgo } }),
@@ -74,21 +86,24 @@ export const getOverview = async (_req: AuthenticatedRequest, res: Response) => 
         TournamentMatch.countDocuments({ createdAt: { $gte: weekAgo } }),
         SavedMatch.countDocuments({ createdAt: { $gte: weekAgo } }),
       ]).then(([a, b]) => a + b),
+      User.countDocuments({ bannedAt: { $exists: true } }),
+      Tournament.countDocuments({ hiddenByAdminAt: { $exists: true } }),
     ]);
     const tournaments = countBy(tournamentsByStatus);
     const tournamentMatches = countBy(tournamentMatchesByStatus);
     const friendly = countBy(friendlyByStatus);
     const sum = (o: Record<string, number>) => Object.values(o).reduce((a, b) => a + b, 0);
     res.status(200).json({
-      users: { total: users, newThisWeek: newUsers },
+      users: { total: users, newThisWeek: newUsers, banned: bannedUsers },
       players: { registered: registeredPlayers, records: playerRecords, suspended: suspendedPlayers },
-      tournaments: { total: sum(tournaments), byStatus: tournaments, newThisWeek: newTournaments },
+      tournaments: { total: sum(tournaments), byStatus: tournaments, newThisWeek: newTournaments, hidden: hiddenTournaments },
       matches: {
         tournament: { total: sum(tournamentMatches), byStatus: tournamentMatches },
         friendly: { total: sum(friendly), byStatus: friendly },
         newThisWeek: matchesThisWeek,
       },
       connectedNow: getActiveUserCount(),
+      liveNow: getLiveGames().length,
     });
   } catch (error) {
     console.error("admin overview failed", error);
@@ -102,6 +117,7 @@ export const listTournaments = async (req: AuthenticatedRequest, res: Response) 
     const query: Record<string, unknown> = {};
     const status = text(req.query.status, 20);
     if (["draft", "active", "completed"].includes(status)) query.status = status;
+    else if (status === "hidden") query.hiddenByAdminAt = { $exists: true };
     const q = text(req.query.q);
     if (q) {
       const pattern = new RegExp(escapeRegExp(q), "i");
@@ -148,6 +164,8 @@ export const listTournaments = async (req: AuthenticatedRequest, res: Response) 
         logoUrl: t.logoUrl ?? "",
         organizerName: t.organizerName ?? "",
         organizer: contacts.get(String(t.organizer)) ?? null,
+        visibility: t.visibility ?? "public",
+        hidden: Boolean(t.hiddenByAdminAt),
         teamsCount: teamsBy.get(String(t._id)) ?? 0,
         matches: matchesBy.get(String(t._id)) ?? {},
         startDate: t.startDate ?? null,
@@ -198,6 +216,10 @@ export const listPlayers = async (req: AuthenticatedRequest, res: Response) => {
     if (type === "registered") query.user = { $exists: true };
     else if (type === "records") query.user = { $exists: false };
     else if (type === "suspended") query.suspendedAt = { $exists: true };
+    else if (type === "banned") {
+      const banned = await User.find({ bannedAt: { $exists: true } }).select("_id").limit(1000).lean();
+      query.user = { $in: banned.map((u) => u._id) };
+    }
     const q = text(req.query.q);
     if (q) {
       const pattern = new RegExp(escapeRegExp(q), "i");
@@ -393,4 +415,154 @@ export const deleteMatch = async (req: AuthenticatedRequest, res: Response) => {
     console.error("admin deleteMatch failed", error);
     res.status(500).json({ message: "Unable to delete match" });
   }
+};
+
+/**
+ * POST /admin/tournaments/:id/hidden  { hidden: boolean }
+ * Hiding forces the tournament private (off explore, live lists, stats and
+ * leaderboards; still open to its organizer and squad players) and locks its
+ * visibility. Unhiding restores the visibility it had before.
+ */
+export const setTournamentHidden = async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const id = oid(req.params.id);
+    const tournament = id ? await Tournament.findById(id) : null;
+    if (!tournament) {
+      res.status(404).json({ message: "Tournament not found" });
+      return;
+    }
+    const hide = req.body?.hidden !== false;
+    if (hide && !tournament.hiddenByAdminAt) {
+      tournament.visibilityBeforeHide = tournament.visibility ?? "public";
+      tournament.visibility = "private";
+      tournament.hiddenByAdminAt = new Date();
+    } else if (!hide && tournament.hiddenByAdminAt) {
+      tournament.visibility = tournament.visibilityBeforeHide ?? "public";
+      tournament.hiddenByAdminAt = undefined;
+      tournament.visibilityBeforeHide = undefined;
+    }
+    // Its live matches drop off the public live list too: exploreLive only
+    // lists matches of public tournaments.
+    await tournament.save();
+    audit(req, hide ? "hide_tournament" : "unhide_tournament", { tournamentId: String(tournament._id), name: tournament.name });
+    res.status(200).json({ hidden: Boolean(tournament.hiddenByAdminAt), visibility: tournament.visibility });
+  } catch (error) {
+    console.error("admin setTournamentHidden failed", error);
+    res.status(500).json({ message: "Unable to update tournament" });
+  }
+};
+
+/**
+ * POST /admin/users/:id/ban  { banned: boolean, reason?: string }
+ * A banned account can't sign in or call the API (403 account_banned), and
+ * its player profile is suspended. Unbanning lifts both.
+ */
+export const setUserBanned = async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const id = oid(req.params.id);
+    const user = id ? await User.findById(id) : null;
+    if (!user) {
+      res.status(404).json({ message: "Account not found" });
+      return;
+    }
+    const ban = req.body?.banned !== false;
+    if (ban && (isAdminEmail(user.email) || String(user._id) === req.user?.id)) {
+      res.status(400).json({ message: "Admin accounts can't be banned." });
+      return;
+    }
+    if (ban && !user.bannedAt) {
+      user.bannedAt = new Date();
+      user.bannedReason = text(req.body?.reason, 300) || undefined;
+    } else if (!ban && user.bannedAt) {
+      user.bannedAt = undefined;
+      user.bannedReason = undefined;
+    }
+    await user.save();
+
+    const profile = await PlayerIdentity.findOne({ user: user._id, mergedInto: { $exists: false } });
+    if (profile) {
+      if (ban && !profile.suspendedAt) {
+        profile.visibilityBeforeSuspension = profile.visibility ?? "public";
+        profile.visibility = "hidden";
+        profile.suspendedAt = new Date();
+        await profile.save();
+      } else if (!ban && profile.suspendedAt) {
+        profile.visibility = profile.visibilityBeforeSuspension ?? "public";
+        profile.suspendedAt = undefined;
+        profile.visibilityBeforeSuspension = undefined;
+        await profile.save();
+      }
+    }
+    // Their matches on air stop showing as live.
+    if (ban) {
+      for (const g of getLiveGames()) if (getGameOwner(g.gameId) === String(user._id)) endLiveGame(g.gameId, "admin");
+    }
+    audit(req, ban ? "ban_user" : "unban_user", { userId: String(user._id), email: user.email, reason: user.bannedReason });
+    res.status(200).json({ banned: Boolean(user.bannedAt), profileSuspended: Boolean(profile?.suspendedAt) });
+  } catch (error) {
+    console.error("admin setUserBanned failed", error);
+    res.status(500).json({ message: "Unable to update account" });
+  }
+};
+
+const n = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
+
+/**
+ * GET /admin/live -- every match on air right now (in server memory), with
+ * how long since its last ball. Includes ones that public lists hide.
+ */
+export const listLiveGames = async (_req: AuthenticatedRequest, res: Response) => {
+  try {
+    const games = getLiveGames();
+    const owners = await contactsFor(games.map((g) => getGameOwner(g.gameId)));
+    const codes = games.map((g) => g.gameId).filter(isTournamentLiveCode);
+    const tMatches = codes.length
+      ? await TournamentMatch.find({ liveCode: { $in: codes } }).select("liveCode tournament").lean()
+      : [];
+    const tournaments = await Tournament.find({ _id: { $in: tMatches.map((m: any) => m.tournament) } })
+      .select("name hiddenByAdminAt visibility")
+      .lean();
+    const tById = new Map(tournaments.map((t: any) => [String(t._id), t]));
+    const tByCode = new Map(tMatches.map((m: any) => [m.liveCode, tById.get(String(m.tournament))]));
+    const now = Date.now();
+    const rows = games
+      .map((g) => {
+        const s = g.state as Record<string, unknown>;
+        const teams = Array.isArray(s.teams) ? s.teams.map((t) => String(t ?? "")) : [];
+        const t: any = tByCode.get(g.gameId);
+        const owner = getGameOwner(g.gameId);
+        return {
+          code: g.gameId,
+          kind: isTournamentLiveCode(g.gameId) ? "tournament" : "friendly",
+          title: teams.filter(Boolean).join(" vs ") || "Match",
+          score: `${n(s.score)}-${n(s.wickets)}`,
+          overs: `${n(s.currentOver)}.${n(s.currentBallOfOver)}`,
+          target: n(s.targetScore),
+          tournamentName: t?.name ?? "",
+          scorerOnline: !g.scorerOffline,
+          scorer: owner ? owners.get(owner) ?? null : null,
+          startedAt: g.startedAt ? new Date(g.startedAt).toISOString() : null,
+          lastBallAt: g.progressAt ? new Date(g.progressAt).toISOString() : null,
+          idleMinutes: g.progressAt ? Math.floor((now - g.progressAt) / 60000) : null,
+        };
+      })
+      .sort((a, b) => (b.idleMinutes ?? 0) - (a.idleMinutes ?? 0));
+    res.setHeader("Cache-Control", "no-store");
+    res.status(200).json({ games: rows, autoEndAfterMinutes: Math.round(LIVE_IDLE_MS / 60000) });
+  } catch (error) {
+    console.error("admin listLiveGames failed", error);
+    res.status(500).json({ message: "Unable to load live matches" });
+  }
+};
+
+/** POST /admin/live/:code/end -- take a stuck match off air now. */
+export const endLive = async (req: AuthenticatedRequest, res: Response) => {
+  const code = text(req.params.code, 40);
+  const ended = code ? endLiveGame(code, "admin") : false;
+  if (!ended) {
+    res.status(404).json({ message: "That match isn't live any more." });
+    return;
+  }
+  audit(req, "end_live_game", { code });
+  res.status(200).json({ message: "Match taken off air" });
 };

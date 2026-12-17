@@ -22,6 +22,9 @@ export interface IUser extends Document {
   emailVerifiedAt?: Date;
   authProvider: AuthProvider;
   avatarUrl?: string;
+  /** Set by a platform admin: the account can't sign in or use the API. */
+  bannedAt?: Date;
+  bannedReason?: string;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -90,6 +93,8 @@ const userSchema = new Schema<IUser>(
       type: String,
       trim: true,
     },
+    bannedAt: { type: Date },
+    bannedReason: { type: String, trim: true },
   },
   {
     timestamps: true,

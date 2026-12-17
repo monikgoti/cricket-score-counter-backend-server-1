@@ -11,6 +11,8 @@ export interface AuthenticatedRequest extends Request {
   };
 }
 
+export const BANNED_MESSAGE = "This account has been banned. Contact support if you think this is a mistake.";
+
 export const requireAuth = async (
   req: AuthenticatedRequest,
   res: Response,
@@ -41,6 +43,10 @@ export const requireAuth = async (
     const user = await User.findById(verification.userId);
     if (!user) {
       res.status(401).json({ message: "Unauthorized" });
+      return;
+    }
+    if (user.bannedAt) {
+      res.status(403).json({ message: BANNED_MESSAGE, code: "account_banned" });
       return;
     }
 
@@ -82,7 +88,7 @@ export const optionalAuth = async (
     }
 
     const user = await User.findById(verification.userId);
-    if (user) {
+    if (user && !user.bannedAt) {
       req.user = {
         id: String(user._id),
         name: user.name,

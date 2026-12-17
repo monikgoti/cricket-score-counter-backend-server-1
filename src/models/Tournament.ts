@@ -44,6 +44,11 @@ export interface ITournament extends Document {
   status: TournamentStatus;
   /** Missing on tournaments created before visibility existed: treat as public. */
   visibility?: TournamentVisibility;
+  /** Set by a platform admin: forced private (off explore, live lists, stats
+   *  and leaderboards) and the organizer can't change visibility until lifted. */
+  hiddenByAdminAt?: Date;
+  /** Visibility before the admin hid it, restored when it's lifted. */
+  visibilityBeforeHide?: TournamentVisibility;
   /** Player of the tournament, confirmed by the organizer. */
   manOfTheTournament?: IPlayerAward;
   createdAt: Date;
@@ -131,6 +136,8 @@ const tournamentSchema = new Schema<ITournament>(
     manOfTheTournament: {
       type: playerAwardSchema,
     },
+    hiddenByAdminAt: { type: Date },
+    visibilityBeforeHide: { type: String, enum: TOURNAMENT_VISIBILITIES },
   },
   {
     timestamps: true,

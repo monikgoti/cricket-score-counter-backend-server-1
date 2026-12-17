@@ -22,7 +22,17 @@ import { getAppConfig } from "./controllers/appConfigController";
 import { SocketIOClientEvents, SocketIOEvents } from "./utils/constant";
 import { getSocketUser, setGameOwner, setSocketServer, setSocketUser } from "./utils/socketState";
 import { verifyTokenWithRefresh } from "./utils/jwt";
-import { forgetLiveGame, markLiveGameOffline, setLiveGamesProvider, touchLiveGame } from "./utils/liveGames";
+import {
+  endLiveGame,
+  forgetLiveGame,
+  idleLiveGameIds,
+  isStaleResend,
+  markLiveGameOffline,
+  rememberEndedState,
+  setLiveGameEnder,
+  setLiveGamesProvider,
+  touchLiveGame,
+} from "./utils/liveGames";
 import { Socket, Server as SocketIOServer } from "socket.io";
 
 type GameScorePayload = Record<string, unknown> | string;
@@ -368,6 +378,28 @@ const forgetGame = (gameId: string): void => {
   lastGameSender.delete(gameId);
 };
 
+// End a live game from the server side (idle sweep or platform admin):
+// viewers are told it ended, it leaves every live list, and a scorer app that
+// reconnects and re-sends the same last state doesn't bring it back. The
+// scorer isn't told; if they score another ball the match is live again.
+setLiveGameEnder((gameId, reason) => {
+  if (!gameScores.has(gameId)) return false;
+  rememberEndedState(gameId, gameScores.get(gameId));
+  const scorerSocket = lastGameSender.get(gameId);
+  forgetGame(gameId);
+  emitGameStatus(gameId, "ended", reason, scorerSocket);
+  return true;
+});
+
+// Matches nobody has scored a ball in for hours (scorer left the app open,
+// match abandoned) stop showing as live.
+const IDLE_SWEEP_MS = 5 * 60 * 1000;
+setInterval(() => {
+  for (const gameId of idleLiveGameIds()) {
+    if (endLiveGame(gameId, "idle")) console.info("[live] ended idle game", gameId);
+  }
+}, IDLE_SWEEP_MS).unref();
+
 app.get("/", (req: Request, res: Response) => {
   res.send("Socket.IO server is running!");
 });
@@ -450,8 +482,10 @@ io.on("connection", (socket: Socket) => {
     (data: { gameId: string } & Record<string, unknown>) => {
       const { gameId } = data || {};
       if (gameId) {
+        // The same last state of a game the server already ended: ignore.
+        if (!gameScores.has(gameId) && isStaleResend(gameId, data)) return;
         gameScores.set(gameId, data);
-        touchLiveGame(gameId);
+        touchLiveGame(gameId, data);
         gameScoresClient.set(socket.id, gameId);
         // A signed-in scorer owns the match (for its private overlay link).
         const scorerUser = getSocketUser(socket.id);
