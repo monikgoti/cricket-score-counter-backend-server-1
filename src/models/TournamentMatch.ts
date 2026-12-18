@@ -156,6 +156,20 @@ const tournamentMatchSchema = new Schema<ITournamentMatch>(
 tournamentMatchSchema.index({ tournament: 1, pairKey: 1, status: 1 });
 tournamentMatchSchema.index({ tournament: 1, createdAt: -1 });
 tournamentMatchSchema.index({ liveCode: 1 }, { unique: true, sparse: true });
+/**
+ * Lets the leaderboard sync list completed matches and when they changed
+ * from the index alone, without reading the (large) snapshots.
+ */
+export const LEADERBOARD_SYNC_INDEX = {
+  status: 1,
+  updatedAt: 1,
+  _id: 1,
+  tournament: 1,
+  team1: 1,
+  team2: 1,
+  winnerTeam: 1,
+} as const;
+tournamentMatchSchema.index(LEADERBOARD_SYNC_INDEX, { name: "leaderboard_sync" });
 
 // Every match gets its permanent live-watch code when it's first saved.
 tournamentMatchSchema.pre("save", function () {

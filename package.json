@@ -25,7 +25,7 @@
     "express": "^5.2.1",
     "jsonwebtoken": "^9.0.3",
     "mongoose": "^9.6.3",
-    "nodemailer": "^7.0.13",
+    "nodemailer": "^10.6.7",
     "socket.io": "^4.8.3",
     "ws": "^8.18.3"
   },
@@ -37,5 +37,8 @@
     "nodemon": "^3.1.14",
     "ts-node": "^10.9.2",
     "typescript": "^5.9.3"
+  },
+  "overrides": {
+    "zod": "^4.6.6"
   }
 }

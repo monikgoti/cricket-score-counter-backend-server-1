@@ -34,6 +34,7 @@ import {
   touchLiveGame,
 } from "./utils/liveGames";
 import { Socket, Server as SocketIOServer } from "socket.io";
+import { startLeaderboardWarmup } from "./controllers/leaderboardController";
 
 type GameScorePayload = Record<string, unknown> | string;
 type LiveUpdatePayload = {
@@ -606,6 +607,7 @@ connectDatabase()
   .then(() => {
     server.listen(PORT, () => {
       console.log(`Server listening on port ${PORT}`);
+      startLeaderboardWarmup();
     });
   })
   .catch((error) => {
